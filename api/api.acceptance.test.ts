@@ -3021,6 +3021,33 @@ test('MCP: a plain tool\'s listed schema admits every call its actions\' own sch
   assert.deepEqual(refused.slice(0, 20), []);
   assert.deepEqual(unsampled, [], 'Every action has a required-only call its schema admits');
 });
+test('MCP: nullable named schemas accept null in tool output, and a read mismatch never says reconcile', async () => {
+  const { createOpenApiApp } = await import('./src/app.js'), { buildMcpCatalog } = await import('./src/mcp/catalog.js');
+  const { invalidApiResponseMessage } = await import('./src/mcp/server.js');
+  const catalog = buildMcpCatalog(await createOpenApiApp());
+  const sample = (name: string) => {
+    const op = catalog.get(name)!, schema = op.tool.outputSchema as Json;
+    return { op, value: structuredClone(sampleValue(schema, schema.$defs ?? {})) as Json };
+  };
+  // A created route (before: null) and a deleted one (after: null, the committed deleteRoute case) both validate.
+  for (const field of ['before', 'after']) {
+    const { op, value } = sample('deleteRoute');
+    value.diff[0][field] = null;
+    assert.deepEqual(op.checkOutput(200, value), { valid: true }, field);
+  }
+  const overview = sample('getInboundOverview');
+  overview.value.routes.data[0].address = null;
+  assert.deepEqual(overview.op.checkOutput(200, overview.value), { valid: true });
+  // A malformed non-null route still fails, and the issue names the field.
+  const bad = sample('deleteRoute');
+  bad.value.diff[0].after = {};
+  const checked = bad.op.checkOutput(200, bad.value);
+  assert.equal(checked.valid, false);
+  if (!checked.valid) assert.match(checked.issues.join('; '), /diff\.0\.after/);
+  // Reads changed nothing: no reconcile wording. Writes keep it, with the mismatched path.
+  assert.doesNotMatch(invalidApiResponseMessage('API response does not match the tool output schema.', false, ['diff.0.after: required']), /reconcile/);
+  assert.match(invalidApiResponseMessage('API response does not match the tool output schema.', true, ['diff.0.after: required']), /Mismatched: diff\.0\.after: required\..*reconcile before retrying/);
+});
 // Flows core (definition.ts, engine.ts, simulate.ts): pure functions, no server. The simulator and the runner share decide.
 const flowsCore = async () => ({ ...await import('./src/flows/definition.js'), ...await import('./src/flows/engine.js'), ...await import('./src/flows/simulate.js') });
 const flowEmails = { welcome: { templateId: 'tpl_welcome', templateRevision: 2, subject: 'Welcome, {{firstName}}' }, upgrade: { templateId: 'tpl_upgrade', templateRevision: 1, subject: 'Ready to upgrade?' }, tip: { templateId: 'tpl_tip', templateRevision: 4, subject: 'One useful shortcut' } };
