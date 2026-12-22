@@ -25,6 +25,12 @@ const RESPONSE_LIMIT = 8 * 1024 * 1024;
 const WIRE_LIMIT = RESPONSE_LIMIT + 1024 * 1024;
 const isMutatingOp = (op: Pick<McpOperation, 'method' | 'tool'>) =>
   !['get', 'head'].includes(op.method.toLowerCase()) && !READ_ONLY_POSTS.has(op.tool.name);
+/** Why a tool answer was refused as INVALID_API_RESPONSE. A read changed nothing, so it never tells the caller to
+ *  reconcile; a write may have committed before its answer failed validation (a delete whose diff has after: null),
+ *  so it does. issues are catalog.ts's sanitized schema paths (known field names and keywords only), safe to show. */
+export function invalidApiResponseMessage(detail: string, mutating: boolean, issues: readonly string[] = []): string {
+  return `${detail}${issues.length ? ` Mismatched: ${issues.join('; ')}.` : ''}${mutating ? ' The operation may already have completed; reconcile before retrying.' : ''}`;
+}
 const SUMMARY_FIELDS = ['id', 'workspaceId', 'listId', 'status', 'state', 'imported', 'subscribed', 'added', 'removed', 'updated', 'created', 'skipped', 'failed', 'queued', 'revision', 'version', 'createdAt', 'updatedAt', 'committedAt'] as const;
 function extractWriteSummary(head: string, tail: string): ObjectValue {
   const out: ObjectValue = {};
@@ -431,13 +437,13 @@ async function serve(app: App, c: Ctx, principal: Principal, catalog: ReadonlyMa
       const parseAndCheck = async () => {
         let data: unknown;
         try { data = text ? JSON.parse(text) : null; }
-        catch { return fail('INVALID_API_RESPONSE', 'API returned invalid JSON. The operation may already have completed; reconcile before retrying.'); }
+        catch { return fail('INVALID_API_RESPONSE', invalidApiResponseMessage('API returned invalid JSON.', mutating)); }
         try { inspect(data); }
         catch {
           if (mutating && response.ok) {
             return { status, requestId: apiRequestId, response: extractWriteSummary(text.slice(0, 8192), text.slice(-4096)), truncated: true as const };
           }
-          return fail('INVALID_API_RESPONSE', 'API response exceeds structural limits. The operation may already have completed; reconcile before retrying.');
+          return fail('INVALID_API_RESPONSE', invalidApiResponseMessage('API response exceeds structural limits.', mutating));
         }
         apiRequestId ??= object(data) && object(data.error) && typeof data.error.requestId === 'string' ? data.error.requestId : null;
         if (!response.ok && status !== 303) throw new ApiFailure({ status, requestId: apiRequestId, error: object(data) && object(data.error) ? data.error : { code: 'API_ERROR', message: 'API request failed.' } });
@@ -484,9 +490,9 @@ async function serve(app: App, c: Ctx, principal: Principal, catalog: ReadonlyMa
     const response = await dispatchAsActor(app, internal, runtime, actor, origin);
     const text = await boundedText(response, MCP_REST_RESPONSE_LIMIT), requestId = response.headers.get('x-request-id');
     let data: unknown = null;
-    try { data = text ? JSON.parse(text) : null; } catch { fail('INVALID_API_RESPONSE', 'API returned invalid JSON. The operation may already have completed; reconcile before retrying.'); }
+    try { data = text ? JSON.parse(text) : null; } catch { fail('INVALID_API_RESPONSE', invalidApiResponseMessage('API returned invalid JSON.', method !== 'GET')); }
     if (!response.ok) throw new ApiFailure({ status: response.status, requestId, error: object(data) && object(data.error) ? data.error : { code: 'API_ERROR', message: 'API request failed.' } });
-    if (!object(data)) fail('INVALID_API_RESPONSE', 'Expected a JSON object from the API. Reconcile an uncertain write before retrying.');
+    if (!object(data)) fail('INVALID_API_RESPONSE', invalidApiResponseMessage('Expected a JSON object from the API.', method !== 'GET'));
     return { status: response.status, requestId, data: data as ObjectValue };
   }
   async function call(name: string, args: ObjectValue): Promise<CallToolResult> {
@@ -542,7 +548,7 @@ async function serve(app: App, c: Ctx, principal: Principal, catalog: ReadonlyMa
       }
       const value = id === 'revokeWorkspaceInvitation' ? await revokeInvitation(op, args, actor as Actor) : await invoke(op, args, actor);
       status = value.status; apiRequestId = value.requestId;
-      if (!object(value.response)) fail('INVALID_API_RESPONSE', 'Expected a JSON object from the API. Reconcile an uncertain write before retrying.');
+      if (!object(value.response)) fail('INVALID_API_RESPONSE', invalidApiResponseMessage('Expected a JSON object from the API.', isMutatingOp(op)));
       let payload = value.response;
       let image: { data: string; mimeType: string } | undefined;
       // Send image bytes once, as an MCP image block, not three times in JSON and content.
@@ -572,7 +578,7 @@ async function serve(app: App, c: Ctx, principal: Principal, catalog: ReadonlyMa
           const checked = op.checkOutput(status, output.structuredContent);
           if (!checked.valid) {
             log('warn', { code: 'MCP_OUTPUT_SCHEMA_MISMATCH', tool: id, status, apiRequestId, issues: checked.issues });
-            fail('INVALID_API_RESPONSE', 'API response does not match the tool output schema. The operation may already have completed; reconcile before retrying.');
+            fail('INVALID_API_RESPONSE', invalidApiResponseMessage('API response does not match the tool output schema.', isMutatingOp(op), checked.issues));
           }
         }
       }
